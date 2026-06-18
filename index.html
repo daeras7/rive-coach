@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rive Animation Viewer</title>
+  <script src="https://unpkg.com/@rive-app/canvas@2.38.1/rive.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width:100%; height:100%; overflow:hidden; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      color: #fff;
+      background: #000;
+    }
+    /* 배경: 항상 풀스크린 */
+    #bg-layer { position:fixed; inset:0; background:url('resources/bg.png') center/cover no-repeat; }
+    /* 스케일러: 1440×900 기준, CSS transform으로 전체 스케일 */
+    #rive-scaler {
+      position: fixed;
+      width: 1440px; height: 900px;
+      left: 50%; top: 50%;
+      transform: translate(-50%, -50%) scale(1);
+      transform-origin: center center;
+    }
+    canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      display: block; background: transparent;
+      /* 1440×900 기준 고정 clip-path */
+      clip-path: inset(115px 903px 215px 207px);
+    }
+    #status { position:absolute; bottom:80px; left:50%; transform:translateX(-50%);
+      font-size:.85rem; color:rgba(255,255,255,0.5); letter-spacing:.05em; }
+    .buttons {
+      position: absolute; bottom: 164px; left: 50%; transform: translateX(-50%);
+      display:flex; gap:12px;
+    }
+    button {
+      padding:12px 28px; border:none; border-radius:50px;
+      font-size:.95rem; font-weight:600; cursor:pointer;
+      transition:all .2s; background:rgba(42,42,74,0.85); color:#8080c0;
+      border:2px solid transparent; backdrop-filter:blur(8px);
+    }
+    button:hover  { background:rgba(58,58,106,0.9); color:#c0c0ff; transform:translateY(-2px); }
+    button.active { background:rgba(64,64,170,0.9); color:#fff; border-color:#8080ff; box-shadow:0 0 20px rgba(80,80,200,.4); }
+  </style>
+</head>
+<body>
+  <!-- 배경: anim-view와 동일한 bg.png -->
+  <div id="file-picker" style="
+    position:fixed; inset:0; z-index:100;
+    background: url('resources/bg.png') center/cover no-repeat;">
+    <!-- 드롭존: 크롭 영역 중앙(캔버스 중앙에서 x+183px 기준) 위에 띄움 -->
+    <div id="drop-zone" ondragover="event.preventDefault()" ondrop="handleDrop(event)"
+      style="
+        position:absolute;
+        left: calc(50% - 348px);
+        top: calc(50% - 50px); transform: translate(-50%, -50%);
+        width:200px; height:260px; border:2px dashed rgba(255,255,255,0.4);
+        border-radius:20px; display:flex; flex-direction:column;
+        align-items:center; justify-content:center; gap:14px;
+        cursor:pointer; color:rgba(255,255,255,0.7);
+        transition:border-color .2s, background .2s;
+        background:rgba(0,0,0,0.25); backdrop-filter:blur(6px);"
+      onmouseenter="this.style.borderColor='rgba(255,255,255,0.8)';this.style.background='rgba(0,0,0,0.4)'"
+      onmouseleave="this.style.borderColor='rgba(255,255,255,0.4)';this.style.background='rgba(0,0,0,0.25)'"
+      onclick="document.getElementById('file-input').click()">
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.7)" stroke-width="1.5">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="17 8 12 3 7 8"/>
+        <line x1="12" y1="3" x2="12" y2="15"/>
+      </svg>
+      <div style="font-size:.9rem; font-weight:600; text-align:center;">.riv 파일 드롭</div>
+      <div style="font-size:.75rem; opacity:.6; text-align:center;">클릭해서 선택</div>
+    </div>
+    <input id="file-input" type="file" accept=".riv" style="display:none"
+      onchange="loadFile(this.files[0])">
+  </div>
+
+
+  <div id="anim-view" style="display:none;">
+    <div id="bg-layer"></div>
+    <div id="rive-scaler">
+      <canvas id="rive-canvas"></canvas>
+      <div id="status"></div>
+      <div class="buttons">
+        <button id="btn-idle"     onclick="playAnim('idle')">Idle</button>
+        <button id="btn-talking"  onclick="playAnim('talking')">Talking</button>
+        <button id="btn-speaking" onclick="playAnim('speaking')">Speaking</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ANIM_NAMES = ['idle', 'talking', 'speaking'];
+    const BLEND_MS   = 500;
+
+    let runtime   = null;
+    let artboard  = null;
+    let renderer  = null;
+    let instances = {};
+    let riveFile  = null;
+    let mixValues = { idle:1, talking:0, speaking:0 };
+    let currentAnim = 'idle';
+    let rafId       = null;
+    let lastTime    = 0;
+
+    // tween
+    let tweenFrom = {}, tweenTarget = {}, tweenStart = 0, tweening = false;
+
+    // 스테이트 머신 모드 (스테이트 머신이 있는 .riv면 Rive가 전환/블렌딩 처리)
+    let useStateMachine = false;
+    let smi      = null;   // StateMachineInstance
+    let smInputs = {};     // 소문자이름 -> { typed, kind, name }
+
+    // 배경(bg.png) 원본 크기 — 스케일러가 배경과 '똑같은' 법칙으로 움직이도록 기준.
+    const BG_W = 1688, BG_H = 950;
+
+    // 핵심: 배경은 CSS `center/cover`로 그려진다.
+    //   cover 스케일 = max(W/BG_W, H/BG_H), 중앙 정렬.
+    // 스케일러도 동일하게 max(...)·중앙 정렬을 써야 캐릭터+마스크가
+    // 해상도/화면비가 바뀌어도 배경에 '고정'되어 따라간다.
+    // (이전엔 min(...) = contain 법칙이라 배경과 따로 놀았음)
+    function updateLayout() {
+      const s = Math.max(window.innerWidth / BG_W, window.innerHeight / BG_H);
+      const scaler = document.getElementById('rive-scaler');
+      if (scaler) scaler.style.transform = `translate(-50%, -50%) scale(${s})`;
+    }
+    window.addEventListener('resize', updateLayout);
+    updateLayout();
+
+    function setStatus(msg) { document.getElementById('status').textContent = msg; }
+
+    function handleDrop(e) {
+      e.preventDefault();
+      const f = e.dataTransfer.files[0];
+      if (f?.name.endsWith('.riv')) loadFile(f);
+    }
+
+    function loadFile(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => initRive(ev.target.result);
+      reader.readAsArrayBuffer(file);
+    }
+
+    async function initRive(buffer) {
+      const picker = document.getElementById('file-picker');
+      if (picker) picker.style.display = 'none';
+      document.getElementById('anim-view').style.display   = 'flex';
+      setStatus('Loading...');
+
+      if (rafId && runtime) { runtime.cancelAnimationFrame(rafId); rafId = null; }
+
+      const canvas = document.getElementById('rive-canvas');
+      const dpr    = window.devicePixelRatio || 1;
+      // 캔버스는 항상 1440×900 기준 고정 (CSS는 부모 scaler가 100%)
+      canvas.width  = Math.round(1440 * dpr);
+      canvas.height = Math.round(900  * dpr);
+
+      try {
+        // 1) WASM 런타임
+        runtime = await rive.RuntimeLoader.awaitInstance();
+
+        // 2) 파일 로드 (비동기)
+        riveFile = await runtime.load(new Uint8Array(buffer));
+
+        // 3) 아트보드
+        artboard = riveFile.defaultArtboard?.() ?? riveFile.artboard?.() ?? riveFile.artboardByIndex?.(0);
+        if (!artboard) throw new Error('아트보드를 찾을 수 없음');
+
+        // 4) 렌더러 — runtime.makeRenderer(canvas) 사용
+        renderer = runtime.makeRenderer(canvas);
+        if (!renderer) throw new Error('렌더러 생성 실패');
+
+        // 5) 스테이트 머신 우선 — 있으면 Rive가 전환/블렌딩을 처리
+        useStateMachine = false; smi = null; smInputs = {}; instances = {};
+        let smCount = 0;
+        try { smCount = artboard.stateMachineCount?.() ?? 0; } catch(e) {}
+
+        if (smCount > 0) {
+          const sm = artboard.stateMachineByName?.('State Machine 1')
+                  || artboard.stateMachineByIndex(0);
+          smi = new runtime.StateMachineInstance(sm, artboard);
+
+          // 입력 enumerate (trigger / bool / number) → 타입별 접근자 저장 + 로그
+          const found = [];
+          const cnt = smi.inputCount();
+          for (let i = 0; i < cnt; i++) {
+            const inp = smi.input(i);
+            let typed = inp, kind = 'unknown';
+            if      (inp.type === runtime.SMIInput.bool)    { typed = inp.asBool();    kind = 'bool'; }
+            else if (inp.type === runtime.SMIInput.trigger) { typed = inp.asTrigger(); kind = 'trigger'; }
+            else if (inp.type === runtime.SMIInput.number)  { typed = inp.asNumber();  kind = 'number'; }
+            smInputs[inp.name.toLowerCase()] = { typed, kind, name: inp.name };
+            found.push(`${inp.name}:${kind}`);
+          }
+          console.log('[SM] "%s" inputs(%d): %s', (sm.name ?? 'State Machine 1'), cnt, found.join(', ') || '(없음)');
+
+          useStateMachine = true;
+          smi.advance(0);
+          artboard.advance(0);
+        } else {
+          // 5-b) 스테이트 머신 없는 파일 — 기존 수동 블렌딩 경로
+          mixValues = { idle:1, talking:0, speaking:0 };
+          ANIM_NAMES.forEach(name => {
+            try {
+              const anim = artboard.animationByName(name);
+              const inst = new runtime.LinearAnimationInstance(anim, artboard);
+              inst.advance(0);       // 첫 프레임 초기화
+              inst.apply(mixValues[name]);
+              instances[name] = inst;
+            } catch(e) { console.warn('anim not found:', name); }
+          });
+        }
+
+        // 6) 렌더 루프 시작 — runtime.requestAnimationFrame 사용 (draw 큐 flush)
+        currentAnim = 'idle';
+        setActive('btn-idle');
+        setStatus(useStateMachine ? 'State Machine' : 'Playing: idle');
+        lastTime = 0;
+        rafId = runtime.requestAnimationFrame(renderLoop);
+
+      } catch(e) {
+        setStatus('Error: ' + (e.message || String(e)));
+        console.error(e);
+      }
+    }
+
+    function easeInOut(t) { return t < .5 ? 2*t*t : -1+(4-2*t)*t; }
+
+    function renderLoop(ts) {
+      rafId = runtime.requestAnimationFrame(renderLoop);
+
+      const delta = lastTime ? Math.min((ts - lastTime) / 1000, 0.1) : 0;
+      lastTime = ts;
+
+      if (useStateMachine) {
+        // 스테이트 머신이 전환·블렌딩·첫프레임 시작까지 모두 처리
+        smi.advance(delta);
+        artboard.advance(delta);
+      } else {
+        // ===== 수동 블렌딩 경로 (스테이트 머신 없는 .riv 용) =====
+        // tween 업데이트
+        let justFinished = false;
+        if (tweening) {
+          const t = Math.min((ts - tweenStart) / BLEND_MS, 1);
+          const e = easeInOut(t);
+          ANIM_NAMES.forEach(n => {
+            mixValues[n] = tweenFrom[n] + (tweenTarget[n] - tweenFrom[n]) * e;
+          });
+          if (t >= 1) { tweening = false; justFinished = true; }
+        }
+
+        // 블렌딩 중 매 프레임 아트보드 재생성 → 속성값 기본값으로 리셋
+        if (riveFile && (tweening || justFinished)) {
+          const savedTimes = {};
+          ANIM_NAMES.forEach(k => { if (instances[k]) savedTimes[k] = instances[k].time; });
+          artboard = riveFile.defaultArtboard?.() ?? riveFile.artboard?.() ?? riveFile.artboardByIndex?.(0);
+          instances = {};
+          ANIM_NAMES.forEach(k => {
+            try {
+              const anim = artboard.animationByName(k);
+              const inst = new runtime.LinearAnimationInstance(anim, artboard);
+              if (savedTimes[k] !== undefined) inst.time = savedTimes[k];
+              instances[k] = inst;
+            } catch(e) {}
+          });
+        }
+
+        // 1) 모든 인스턴스 시간 진행
+        ANIM_NAMES.forEach(n => { if (instances[n]) instances[n].advance(delta); });
+
+        // 2) 정규화된 '누적' 가중치로 블렌딩 (기본 포즈 누출 방지 → opacity 고스팅 제거)
+        let cum = 0;
+        ANIM_NAMES.forEach(n => {
+          const w = mixValues[n];
+          if (!instances[n] || w <= 0.0001) return;
+          cum += w;
+          instances[n].apply(w / cum);
+        });
+        artboard.advance(delta);
+      }
+
+      // 렌더
+      renderer.clear();
+      renderer.save();
+      const canvas = document.getElementById('rive-canvas');
+      const dpr = window.devicePixelRatio || 1;
+      // DPR 변경 시 캔버스 리사이즈 (CSS scale은 scaler div가 처리)
+      const targetW = Math.round(1440 * dpr);
+      const targetH = Math.round(900  * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width  = targetW;
+        canvas.height = targetH;
+        updateLayout(); // scaler transform도 갱신
+      }
+      // 항상 1440×900 기준 고정 프레임
+      renderer.align(
+        runtime.Fit.contain,
+        runtime.Alignment.center,
+        { minX: 0, minY: 0, maxX: 1440 * dpr, maxY: 900 * dpr },
+        artboard.bounds,
+        dpr
+      );
+      renderer.transform(0.54, 0, 0, 0.54, -92 * dpr, 64 * dpr);
+      artboard.draw(renderer);
+      renderer.restore();
+      renderer.flush();
+    }
+
+    function playAnim(name) {
+      if (name === currentAnim) return;
+      currentAnim = name;
+      setActive('btn-' + name);
+      setStatus(useStateMachine ? name : 'Playing: ' + name);
+
+      if (useStateMachine) { driveStateMachine(name); return; }
+
+      // ----- 수동 블렌딩 경로 -----
+      // 들어오는(전환 대상) 애니메이션을 항상 첫 프레임부터 재생
+      if (instances[name]) instances[name].time = 0;
+
+      tweenFrom   = { ...mixValues };
+      tweenTarget = {};
+      ANIM_NAMES.forEach(k => { tweenTarget[k] = k === name ? 1.0 : 0.0; });
+      tweenStart  = performance.now();
+      tweening    = true;
+    }
+
+    // 버튼(idle/talking/speaking)을 스테이트 머신 입력에 매핑해 구동.
+    // 입력 구성을 모를 수 있으므로 trigger/bool/number 모두 적응적으로 처리.
+    function nameMatch(key, name) {
+      const a = key, b = name;
+      return a === b || a.startsWith(b.slice(0,4)) || b.startsWith(a.slice(0,4));
+    }
+    function driveStateMachine(name) {
+      const keys = Object.keys(smInputs);
+      if (!keys.length) {
+        console.warn('[SM] 입력이 없습니다 — 데이터 바인딩/자동전환 방식일 수 있어요. 콘솔의 입력 목록을 확인하세요.');
+        return;
+      }
+      // 1) 이름이 일치하는 입력
+      const mk = keys.find(k => nameMatch(k, name));
+      if (mk) {
+        const { typed, kind } = smInputs[mk];
+        if (kind === 'trigger') typed.fire();
+        else if (kind === 'bool') {
+          typed.value = true;
+          // 다른 애니메이션 이름의 bool은 끔 (상호 배타 가정)
+          ANIM_NAMES.forEach(a => {
+            if (a === name) return;
+            const ok = keys.find(k => nameMatch(k, a));
+            if (ok && smInputs[ok].kind === 'bool') smInputs[ok].typed.value = false;
+          });
+        }
+        else if (kind === 'number') typed.value = ANIM_NAMES.indexOf(name);
+        return;
+      }
+      // 2) 이름 매칭 실패 + number 입력이 있으면 인덱스로 구동 (idle=0, talking=1, speaking=2)
+      //    우선순위: state/anim → "number 1" → 첫 번째 number (여분 입력이 끼어도 안전)
+      const numKey = keys.find(k => k === 'state' || k === 'anim')
+                  || keys.find(k => k === 'number 1')
+                  || keys.find(k => smInputs[k].kind === 'number');
+      if (numKey) { smInputs[numKey].typed.value = ANIM_NAMES.indexOf(name); return; }
+      console.warn('[SM] "%s"에 맞는 입력을 못 찾음. 사용 가능한 입력:', name, keys);
+    }
+
+    function resetArtboard() {
+      if (!riveFile) return;
+      artboard = riveFile.defaultArtboard?.() ?? riveFile.artboard?.() ?? riveFile.artboardByIndex?.(0);
+      instances = {};
+      ANIM_NAMES.forEach(k => {
+        try {
+          const anim = artboard.animationByName(k);
+          const inst = new runtime.LinearAnimationInstance(anim, artboard);
+          inst.time = 0;
+          inst.apply(mixValues[k]);
+          instances[k] = inst;
+        } catch(e) {}
+      });
+    }
+
+    function setActive(id) {
+      document.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+      document.getElementById(id)?.classList.add('active');
+    }
+
+    // 기본 .riv 자동 로드 — 드래그앤드롭 없이 바로 재생.
+    // (웹 서버/배포 환경에서 동작. fetch 실패 시에만 파일 선택 UI를 남겨둠)
+    const DEFAULT_RIV = 'resources/w1_rnb_state.riv';
+    async function loadDefault() {
+      try {
+        const res = await fetch(DEFAULT_RIV);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const buf = await res.arrayBuffer();
+        await initRive(buf);
+      } catch (e) {
+        console.warn('기본 파일 로드 실패 — 파일 선택 UI 표시:', e);
+        // #file-picker는 기본 표시 상태이므로 그대로 둠 (수동 드롭 가능)
+      }
+    }
+    loadDefault();
+
+  </script>
+</body>
+</html>
