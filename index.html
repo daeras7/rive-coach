@@ -179,7 +179,7 @@
         try { smCount = artboard.stateMachineCount?.() ?? 0; } catch(e) {}
 
         if (smCount > 0) {
-          const sm = artboard.stateMachineByName?.('State Machine 1')
+          const sm = artboard.stateMachineByName?.('State Machine')
                   || artboard.stateMachineByIndex(0);
           smi = new runtime.StateMachineInstance(sm, artboard);
 
